@@ -20,7 +20,7 @@ It's a single 8 MB program. Double-click it for a small floating recorder button
 
 Start **meetrec** from the Start menu (or double-click `meetrec.exe`). A small pill appears in the bottom-right corner; drag it anywhere. It shows the recording time and two level bars (your mic, the PC's sound), so you can see it's hearing the meeting.
 
-**Click it** for the menu: Start / Stop, Pause, Screenshot now, the spoken **language** and the number of **people** (remembered for next time), where the sound comes from (below), slide screenshots on/off, the recordings folder, **Hide to taskbar** and Quit.
+**Click it** for the menu: Start / Stop, Pause, Screenshot now, the spoken **language** and the number of **people** (remembered for next time), where the sound comes from (below), **Screenshots** (off, the meeting window, or one of your screens: with more than one display, each is listed by where it sits, like "Screen on the right"; you can switch during a meeting too), the recordings folder, **Hide to taskbar** and Quit.
 
 **Sound from:** *All PC sound* (the default: everything the PC plays), **only one app** (the apps that have played sound are listed, e.g. *Only Zoom*, *Only Teams*, *Only Chrome*), or *No PC sound* for an in-person meeting. Recording only the meeting app leaves out notification sounds, music and videos. The pill then shows that app's icon. If the app isn't running when you start, meetrec records all PC sound instead (so nothing is lost) and says so in the menu; if it closes mid-meeting, meetrec waits for it to come back. Recording one app needs Windows 11 (on Windows 10 those entries are greyed out).
 

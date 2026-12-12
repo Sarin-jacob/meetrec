@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"log"
 	"os"
 	"os/exec"
@@ -248,7 +249,8 @@ const (
 	cmdPause
 	cmdShotNow
 	cmdShotsPause
-	cmdShotsPref
+	cmdShotsOff // "Screenshots" menu: none
+	cmdShotsWindow
 	cmdOpenFolder
 	cmdOpenWeb
 	cmdHide
@@ -271,6 +273,8 @@ const (
 	cmdUploadBase  = 600 // ... upload recording i
 	cmdOpenRecBase = 650 // ... open its folder
 	maxPendingMenu = 40
+	cmdScreenBase  = 700 // "Screenshots" menu: screen i
+	maxScreenMenu  = 16
 )
 
 type finishForm struct {
@@ -328,6 +332,7 @@ type gui struct {
 	menuApps    []audioApp
 	menuMics    []micDevice
 	menuPending []pendingRec
+	menuScreens []image.Rectangle
 	appIcon     uintptr // icon of the app whose sound is recorded (0 = none)
 	iconPath    string
 
@@ -1098,6 +1103,69 @@ func (g *gui) micMenu(add func(m uintptr, flags uintptr, id int, text string), c
 	return m, "Microphone: " + label
 }
 
+// shotsMenu: "Screenshots: …" → Off, the meeting window, or one of the screens. During a
+// recording a different window or screen can still be picked (it applies straight away);
+// turning them off then is "Pause screenshots".
+func (g *gui) shotsMenu(add func(m uintptr, flags uintptr, id int, text string), check func(bool) uintptr) (uintptr, string) {
+	m, _, _ := pCreatePopupMenu.Call()
+	prefs := g.cfg.GUI
+	busy := g.phase == phRecording || g.phase == phFinishing || g.phase == phUploading
+	live := g.phase == phRecording && g.sess != nil && g.sess.shooter != nil
+	var flags, offFlags uintptr
+	if busy && !live {
+		flags = mfGrayed // this recording has none: they can't be started halfway
+	}
+	if busy {
+		offFlags = mfGrayed
+	}
+	add(m, offFlags|check(prefs.NoShots), cmdShotsOff, "Off")
+	add(m, flags|check(!prefs.NoShots && prefs.Screen == ""), cmdShotsWindow, "The meeting window (found by itself)")
+	pAppendMenuW.Call(m, mfSeparator, 0, 0)
+	g.menuScreens = displayRects()
+	if len(g.menuScreens) > maxScreenMenu {
+		g.menuScreens = g.menuScreens[:maxScreenMenu]
+	}
+	labels := screenLabels(g.menuScreens)
+	at := -1
+	if prefs.Screen != "" {
+		at = findScreen(g.menuScreens, prefs.Screen)
+	}
+	for i, l := range labels {
+		add(m, flags|check(!prefs.NoShots && i == at), cmdScreenBase+i, l)
+	}
+	if prefs.Screen != "" && at < 0 {
+		add(m, mfGrayed|check(!prefs.NoShots), 0, "A screen that isn't connected now (the meeting window is used)")
+	}
+	label := "meeting window"
+	switch {
+	case prefs.NoShots:
+		label = "off"
+	case at >= 0:
+		label = strings.ToLower(labels[at][:1]) + labels[at][1:]
+	}
+	return m, "Screenshots: " + label
+}
+
+// shotSource: where the next screenshots come from, as the session wants it. missing is
+// true when the chosen screen isn't connected (then the meeting window is used).
+func (g *gui) shotSource() (window string, display int, missing bool) {
+	if g.cfg.GUI.Screen == "" {
+		return "auto", max(0, mainScreen(displayRects())), false
+	}
+	rects := displayRects()
+	if i := findScreen(rects, g.cfg.GUI.Screen); i >= 0 {
+		return "screen", i, false
+	}
+	return "auto", max(0, mainScreen(rects)), true
+}
+
+func (g *gui) applyShotSource() {
+	if g.phase == phRecording && g.sess != nil && g.sess.shooter != nil {
+		window, display, _ := g.shotSource()
+		g.sess.shooter.setSource(window, display)
+	}
+}
+
 // pendingMenu: "Not uploaded (N)" → one entry per recording (Upload / Open folder), then
 // "Upload all". 0 when there's nothing waiting.
 func (g *gui) pendingMenu(add func(m uintptr, flags uintptr, id int, text string)) (uintptr, string) {
@@ -1276,9 +1344,8 @@ func (g *gui) menu() {
 	pAppendMenuW.Call(menu, mfPopup|fixed, sound, uintptr(unsafe.Pointer(u16(soundLabel))))
 	mics, micLabel := g.micMenu(add, check, fixed)
 	pAppendMenuW.Call(menu, mfPopup|fixed, mics, uintptr(unsafe.Pointer(u16(micLabel))))
-	if g.phase != phRecording {
-		add(menu, mfString|check(!g.cfg.GUI.NoShots), cmdShotsPref, "Take slide screenshots")
-	}
+	shots, shotsLabel := g.shotsMenu(add, check)
+	pAppendMenuW.Call(menu, mfPopup, shots, uintptr(unsafe.Pointer(u16(shotsLabel))))
 	sep()
 	add(menu, mfString, cmdOpenFolder, "Open recordings folder")
 	if g.loggedIn {
@@ -1310,9 +1377,17 @@ func (g *gui) command(id int) {
 		g.sess.screenshot()
 	case id == cmdShotsPause:
 		g.toggleShots()
-	case id == cmdShotsPref:
-		g.cfg.GUI.NoShots = !g.cfg.GUI.NoShots
+	case id == cmdShotsOff:
+		g.cfg.GUI.NoShots = true
 		g.savePrefs()
+	case id == cmdShotsWindow:
+		g.cfg.GUI.NoShots, g.cfg.GUI.Screen = false, ""
+		g.savePrefs()
+		g.applyShotSource()
+	case id >= cmdScreenBase && id < cmdScreenBase+len(g.menuScreens):
+		g.cfg.GUI.NoShots, g.cfg.GUI.Screen = false, screenKey(g.menuScreens[id-cmdScreenBase])
+		g.savePrefs()
+		g.applyShotSource()
 	case id == cmdOpenFolder:
 		dir := defaultBaseDir()
 		if g.sess != nil {
@@ -1408,13 +1483,17 @@ func (g *gui) toggleShots() {
 
 func (g *gui) start() {
 	p := g.cfg.GUI
-	sess, err := startSession(recOptions{BaseDir: defaultBaseDir(), Shots: !p.NoShots, Window: "auto",
+	window, display, missing := g.shotSource()
+	sess, err := startSession(recOptions{BaseDir: defaultBaseDir(), Shots: !p.NoShots, Window: window, Display: display,
 		NoMic: p.NoMic, MicDevice: p.MicID, NoSystem: p.NoSystem, App: p.App})
 	if err != nil {
 		messageBox(g.overlay, "Couldn't start recording: "+err.Error(), mbIconWarning)
 		return
 	}
 	g.sess, g.phase, g.note = sess, phRecording, ""
+	if missing && !p.NoShots {
+		g.note = "the screen chosen for screenshots isn't connected: using the meeting window"
+	}
 	if !g.loggedIn {
 		g.note = "not signed in: this recording will be kept but not sent"
 	}

@@ -40,6 +40,8 @@ type guiPrefs struct {
 	Language string `json:"language,omitempty"` // last spoken language chosen
 	People   int    `json:"people,omitempty"`   // 0 = not sure
 	NoShots  bool   `json:"no_shots,omitempty"`
+	// screenshots of this screen ("x,y,w,h", see screenKey) instead of the meeting window
+	Screen string `json:"screen,omitempty"`
 	// updates are installed automatically unless this is set (menu: Update automatically)
 	NoAutoUpdate bool   `json:"no_auto_update,omitempty"`
 	NoMic        bool   `json:"no_mic,omitempty"`    // record without the microphone

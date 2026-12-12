@@ -17,6 +17,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +39,8 @@ type shotTaker struct {
 	paused bool
 	force  chan struct{}
 	where  string // what's being captured, for the status line
+	srcGen int    // bumped by setSource; the capture loop starts over when it changes
+	seen   int    // the srcGen the capture loop is using
 
 	an     *analyzer
 	hwnd   uintptr
@@ -107,12 +110,33 @@ func (s *shotTaker) run(stop <-chan struct{}) {
 	}
 }
 
+// setSource switches what is captured, also in the middle of a recording: window is
+// "auto", "screen" or part of a window title; display is the screen to use.
+func (s *shotTaker) setSource(window string, display int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if window == s.window && display == s.display {
+		return
+	}
+	s.window, s.display = window, display
+	s.srcGen++
+}
+
 // capture grabs the meeting window (found automatically or by title), else the screen.
 func (s *shotTaker) capture() (*image.RGBA, error) {
-	if s.window != "screen" {
+	s.mu.Lock()
+	window, display, gen := s.window, s.display, s.srcGen
+	s.mu.Unlock()
+	if gen != s.seen { // a different window or screen: keep what was showing, then start over
+		s.seen = gen
+		s.commit("source changed")
+		s.cur, s.hwnd = nil, 0
+		s.an = &analyzer{faces: s.an.faces}
+	}
+	if window != "screen" {
 		if s.hwnd == 0 || !windowAlive(s.hwnd) || time.Since(s.hwndAt) > 30*time.Second {
 			s.hwndAt = time.Now()
-			if w, ok := findWindow(s.window); ok {
+			if w, ok := findWindow(window); ok {
 				if w.hwnd != s.hwnd {
 					s.setWhere("window \"" + shorten(w.title, 40) + "\"")
 				}
@@ -129,8 +153,15 @@ func (s *shotTaker) capture() (*image.RGBA, error) {
 			// some apps can't draw themselves off-screen: fall back to the screen
 		}
 	}
-	s.setWhere(fmt.Sprintf("screen %d", s.display))
-	return screenshot.CaptureDisplay(s.display)
+	rects := displayRects()
+	if display >= len(rects) { // unplugged since: use the main one
+		display = max(0, mainScreen(rects))
+	}
+	if display < len(rects) { // "the main screen (1920×1080)"
+		l := screenLabels(rects)[display]
+		s.setWhere("the " + strings.ToLower(l[:1]) + l[1:])
+	}
+	return screenshot.CaptureDisplay(display)
 }
 
 func (s *shotTaker) setWhere(w string) {
@@ -331,6 +362,93 @@ func shorten(s string, n int) string {
 }
 
 func displayCount() int { return screenshot.NumActiveDisplays() }
+
+// displayRects: where each screen sits on the desktop, in the order CaptureDisplay uses.
+func displayRects() []image.Rectangle {
+	out := make([]image.Rectangle, displayCount())
+	for i := range out {
+		out[i] = screenshot.GetDisplayBounds(i)
+	}
+	return out
+}
+
+// mainScreen: the screen Windows calls main (the one at 0,0); -1 if none is.
+func mainScreen(rects []image.Rectangle) int {
+	for i, r := range rects {
+		if r.Min == (image.Point{}) {
+			return i
+		}
+	}
+	return -1
+}
+
+// screenLabels names screens the way a person sees them: the main one, and where the
+// others sit next to it ("Screen on the right"), with their size. Windows' own display
+// numbers don't follow the capture order, so numbers alone would mislead.
+func screenLabels(rects []image.Rectangle) []string {
+	out := make([]string, len(rects))
+	if len(rects) == 1 {
+		out[0] = fmt.Sprintf("Whole screen (%d×%d)", rects[0].Dx(), rects[0].Dy())
+		return out
+	}
+	m := mainScreen(rects)
+	for i, r := range rects {
+		size := fmt.Sprintf("%d×%d", r.Dx(), r.Dy())
+		if m < 0 {
+			out[i] = fmt.Sprintf("Screen %d (%s)", i+1, size)
+			continue
+		}
+		main := rects[m]
+		c := image.Pt((r.Min.X+r.Max.X)/2, (r.Min.Y+r.Max.Y)/2)
+		switch {
+		case i == m:
+			out[i] = "Main screen (" + size + ")"
+		case c.X >= main.Max.X:
+			out[i] = "Screen on the right (" + size + ")"
+		case c.X < main.Min.X:
+			out[i] = "Screen on the left (" + size + ")"
+		case c.Y < main.Min.Y:
+			out[i] = "Screen above (" + size + ")"
+		default:
+			out[i] = "Screen below (" + size + ")"
+		}
+	}
+	seen := map[string]int{}
+	for _, l := range out {
+		seen[l]++
+	}
+	for i, l := range out { // two alike (say, two on the right): number them in capture order
+		if seen[l] > 1 {
+			out[i] = fmt.Sprintf("%s, screen %d", l, i+1)
+		}
+	}
+	return out
+}
+
+// screenKey remembers a screen by where it sits and its size ("x,y,w,h"): its index can
+// change when screens are plugged in or out.
+func screenKey(r image.Rectangle) string {
+	return fmt.Sprintf("%d,%d,%d,%d", r.Min.X, r.Min.Y, r.Dx(), r.Dy())
+}
+
+// findScreen finds a remembered screen: the same place and size, else the same place
+// (its resolution changed). -1 when it isn't connected.
+func findScreen(rects []image.Rectangle, key string) int {
+	for i, r := range rects {
+		if screenKey(r) == key {
+			return i
+		}
+	}
+	var x, y int
+	if _, err := fmt.Sscanf(key, "%d,%d,", &x, &y); err == nil {
+		for i, r := range rects {
+			if r.Min == image.Pt(x, y) {
+				return i
+			}
+		}
+	}
+	return -1
+}
 
 func displayInfo(i int) string {
 	r := screenshot.GetDisplayBounds(i)
