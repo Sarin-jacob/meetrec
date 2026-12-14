@@ -287,6 +287,7 @@ type finishForm struct {
 	context                              uintptr // names, jargon, what it's about
 	personal                             uintptr // the "personal" checkbox (0 when not offered)
 	ok, badge                            uintptr // the Upload button; the "PERSONAL" badge
+	shots                                uintptr // "Screenshots: 4 of 5 will be sent" (0 when there are none)
 	personalOn                           bool    // the checkbox is ticked
 	light                                bool    // high contrast: system colours, no dark theme
 	left                                 int     // seconds before uploading with the defaults; -1 = stopped
@@ -332,7 +333,8 @@ type gui struct {
 	winFrom             rect32
 	stopDown, stopHover bool // the pill's Stop button: pressed, and the pointer over it
 
-	fin finishForm
+	fin  finishForm
+	pick shotPicker // the screenshot picker, opened from the finish window
 
 	// sources and recordings offered in the last menu (ids refer into these)
 	menuApps    []audioApp
@@ -529,6 +531,7 @@ func (g *gui) createWindows() {
 	registerClass("meetrecTaskbar"+instance, windows.NewCallback(taskbarProc), 0)
 	btnFace, _, _ := pGetSysColorBrush.Call(15) // COLOR_BTNFACE
 	registerClass("meetrecFinish"+instance, windows.NewCallback(finishProc), btnFace)
+	registerClass("meetrecShots"+instance, windows.NewCallback(pickProc), 0)
 
 	x, y := g.cfg.GUI.X, g.cfg.GUI.Y
 	if !g.onScreen(x, y) {
@@ -1659,6 +1662,7 @@ var percent = regexp.MustCompile(`(\d+)%`)
 var shotCount = regexp.MustCompile(`(\d+/\d+)`)
 
 func (g *gui) finish(send bool) {
+	g.closePicker() // keeps what was chosen so far
 	f := g.defaultFields()
 	if g.fin.hwnd != 0 {
 		if t := strings.TrimSpace(getText(g.fin.title)); t != "" {
@@ -1736,7 +1740,12 @@ func (g *gui) openFinish(dur float64) {
 		off = 34
 	}
 	const ctx = 70.0 // the context box and its hint
-	W, H := g.px(420), g.px(292+off+ctx)
+	shotList := listShots(filepath.Join(g.sess.dir, "shots"))
+	shotsRow := 0.0 // "Screenshots: all 5 will be sent  [Choose…]"
+	if len(shotList) > 0 {
+		shotsRow = 36
+	}
+	W, H := g.px(420), g.px(292+off+ctx+shotsRow)
 	at := centreIn(g.workAreaHere(), int(W), int(H))
 	x, y := int32(at.X), int32(at.Y)
 	hw, _, _ := pCreateWindowExW.Call(wsExTopmost|wsExDlgmodalframe|wsExAppwindow,
@@ -1759,11 +1768,7 @@ func (g *gui) openFinish(dur float64) {
 		}
 		return c
 	}
-	shots := ""
-	if n := g.sess.shotsTaken(); n > 0 {
-		shots = fmt.Sprintf(" · %d screenshot(s)", n)
-	}
-	recorded := child("STATIC", "Recorded "+fmtDur(dur)+shots, 0, 16, 12, 270, 20, 0)
+	recorded := child("STATIC", "Recorded "+fmtDur(dur), 0, 16, 12, 270, 20, 0) // screenshots get their own row
 	pSendMessageW.Call(recorded, wmSetFont, g.fontBold, 1)
 	g.fin.badge = child("STATIC", "● PERSONAL", ssRight, 286, 12, 110, 20, idBadge)
 	pSendMessageW.Call(g.fin.badge, wmSetFont, g.fontBold, 1)
@@ -1795,6 +1800,15 @@ func (g *gui) openFinish(dur float64) {
 	g.fin.context = child("EDIT", "", wsBorder|wsTabstop|wsVscroll|esMultiline|esAutoVScroll|esWantRet, 110, 143+off, 286, 46, idContext)
 	child("STATIC", "Optional: names, jargon, what it's about", 0, 110, 192+off, 286, 18, idNote)
 	off += ctx
+	if len(shotList) > 0 {
+		g.fin.shots = child("STATIC", shotsLine(shotList), 0, 16, 150+off, 270, 20, idShotsLabel)
+		choose := uintptr(0)
+		if !g.fin.light {
+			choose = bsOwnerDraw
+		}
+		child("BUTTON", "Choose…", wsTabstop|choose, 300, 145+off, 96, 28, idChooseShots)
+		off += shotsRow
+	}
 	g.fin.countdown = child("STATIC", "", 0, 16, 148+off, 380, 20, idCountdown)
 	child("STATIC", "Discard keeps the recording in its folder without sending it.", 0, 16, 172+off, 380, 20, idNote)
 	send := "Upload"
@@ -1941,6 +1955,9 @@ func finishProc(hwnd, m, wp, lp uintptr) uintptr {
 			g.finish(true)
 		case id == idCancel:
 			g.finish(false)
+		case id == idChooseShots:
+			g.stopCountdown() // they're choosing: no upload by itself
+			g.openPicker()
 		case id == idPersonalLabel || id == idPersonalBox:
 			if id == idPersonalLabel { // clicking the words ticks the box too
 				on, _, _ := pSendMessageW.Call(g.fin.personal, bmGetCheck, 0, 0)
