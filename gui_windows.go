@@ -65,6 +65,10 @@ var (
 	pSetCapture                    = user32.NewProc("SetCapture")
 	pReleaseCapture                = user32.NewProc("ReleaseCapture")
 	pGetCursorPos                  = user32.NewProc("GetCursorPos")
+	pMonitorFromPoint              = user32.NewProc("MonitorFromPoint")
+	pMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
+	pGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
+	pTrackMouseEvent               = user32.NewProc("TrackMouseEvent")
 	pMessageBoxW                   = user32.NewProc("MessageBoxW")
 	pSetWindowTextW                = user32.NewProc("SetWindowTextW")
 	pLoadCursorW                   = user32.NewProc("LoadCursorW")
@@ -114,6 +118,7 @@ const (
 	wmTimer, wmHotkey                         = 0x113, 0x312
 	wmMouseMove, wmLButtonDown, wmLButtonUp   = 0x200, 0x201, 0x202
 	wmRButtonUp, wmSetIcon, wmNull            = 0x205, 0x80, 0x0
+	wmMouseLeave                              = 0x2A3
 	wmShowOverlay                             = 0x8001 // WM_APP+1: a second launch asks us to show up
 	wmAccess                                  = 0x8002 // WM_APP+2: the server said what this account may do
 	wmUpdate                                  = 0x8003 // WM_APP+3: an update check finished (wParam: how it was asked)
@@ -325,6 +330,7 @@ type gui struct {
 	dragging, dragMoved bool
 	dragFrom            point
 	winFrom             rect32
+	stopDown, stopHover bool // the pill's Stop button: pressed, and the pointer over it
 
 	fin finishForm
 
@@ -440,7 +446,7 @@ func runGUI() {
 	g.scale = float64(dpi) / 96
 	g.font = makeFont(10, 400)
 	g.fontBold = makeFont(10, 600)
-	g.w, g.h = g.px(196), g.px(40)
+	g.w, g.h = g.px(220), g.px(40) // room for the Stop button while recording
 	if !highContrast() {
 		darkMenus()
 	}
@@ -708,13 +714,34 @@ func overlayProc(hwnd, m, wp, lp uintptr) uintptr {
 		g.hotkey(wp)
 		return 0
 	case wmLButtonDown:
+		if g.onStop(lp) {
+			g.stopDown = true
+			pSetCapture.Call(hwnd)
+			g.redraw()
+			return 0
+		}
 		var pt point
 		pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		g.dragging, g.dragMoved, g.dragFrom = true, false, pt
 		pGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&g.winFrom)))
 		pSetCapture.Call(hwnd)
 		return 0
+	case wmMouseLeave:
+		if g.stopHover {
+			g.stopHover = false
+			g.redraw()
+		}
+		return 0
 	case wmMouseMove:
+		if over := g.onStop(lp); over != g.stopHover {
+			g.stopHover = over
+			g.redraw()
+			if over { // tell us when the pointer leaves, to drop the highlight
+				tme := trackmouseevent{flags: 0x2, hwnd: hwnd} // TME_LEAVE
+				tme.size = uint32(unsafe.Sizeof(tme))
+				pTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			}
+		}
 		if g.dragging {
 			var pt point
 			pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -726,6 +753,15 @@ func overlayProc(hwnd, m, wp, lp uintptr) uintptr {
 		}
 		return 0
 	case wmLButtonUp:
+		if g.stopDown {
+			g.stopDown = false
+			pReleaseCapture.Call()
+			if g.onStop(lp) {
+				g.stop() // a click here is the person's own input: the finish window may take the focus
+			}
+			g.redraw()
+			return 0
+		}
 		if g.dragging {
 			g.dragging = false
 			pReleaseCapture.Call()
@@ -769,6 +805,21 @@ func overlayProc(hwnd, m, wp, lp uintptr) uintptr {
 	}
 	r, _, _ := pDefWindowProcW.Call(hwnd, m, wp, lp)
 	return r
+}
+
+type trackmouseevent struct {
+	size, flags uint32
+	hwnd        uintptr
+	hoverTime   uint32
+}
+
+// onStop: whether a mouse message's point (client coordinates in lp) is on the Stop
+// button, which is only there while recording.
+func (g *gui) onStop(lp uintptr) bool {
+	if g.phase != phRecording {
+		return false
+	}
+	return image.Pt(loword(lp), hiword(lp)).In(stopButton(int(g.w), int(g.h), g.scale))
 }
 
 func taskbarProc(hwnd, m, wp, lp uintptr) uintptr {
@@ -851,6 +902,17 @@ func (g *gui) draw(hdc uintptr) {
 	right := w - g.px(12)
 	iconSize := g.px(20)
 	if g.phase == phRecording {
+		// the Stop button at the right end: a red square on a key that lightens under the pointer
+		b := stopButton(int(w), int(h), g.scale)
+		key := rgb(60, 62, 70)
+		if g.stopHover || g.stopDown {
+			key = rgb(92, 95, 106)
+		}
+		fill(rect32{int32(b.Min.X), int32(b.Min.Y), int32(b.Max.X), int32(b.Max.Y)}, key)
+		sq := g.px(10)
+		cx, cy := int32(b.Min.X+b.Max.X)/2, int32(b.Min.Y+b.Max.Y)/2
+		fill(rect32{cx - sq/2, cy - sq/2, cx - sq/2 + sq, cy - sq/2 + sq}, rgb(235, 60, 50))
+		w -= int32(b.Dx()) + g.px(14) // the bars and text sit left of it
 		// mic and PC level bars
 		mic, pc := g.sess.levels()
 		bw, bh := g.px(4), g.px(20)
@@ -893,7 +955,7 @@ func (g *gui) draw(hdc uintptr) {
 	pDrawTextW.Call(mem, uintptr(unsafe.Pointer(t)), ^uintptr(0), uintptr(unsafe.Pointer(&tr)), 0x20|0x4|0x8000)
 	pSelectObject.Call(mem, of)
 
-	pBitBlt.Call(hdc, 0, 0, uintptr(w), uintptr(h), mem, 0, 0, 0x00CC0020) // SRCCOPY
+	pBitBlt.Call(hdc, 0, 0, uintptr(g.w), uintptr(h), mem, 0, 0, 0x00CC0020) // SRCCOPY (w may have shrunk for the Stop button)
 }
 
 func (g *gui) redraw() {
@@ -1675,9 +1737,8 @@ func (g *gui) openFinish(dur float64) {
 	}
 	const ctx = 70.0 // the context box and its hint
 	W, H := g.px(420), g.px(292+off+ctx)
-	var wa rect32
-	pSystemParametersInfoW.Call(0x30, 0, uintptr(unsafe.Pointer(&wa)), 0)
-	x, y := (wa.Left+wa.Right-W)/2, (wa.Top+wa.Bottom-H)/2
+	at := centreIn(g.workAreaHere(), int(W), int(H))
+	x, y := int32(at.X), int32(at.Y)
 	hw, _, _ := pCreateWindowExW.Call(wsExTopmost|wsExDlgmodalframe|wsExAppwindow,
 		uintptr(unsafe.Pointer(u16("meetrecFinish"+instance))), uintptr(unsafe.Pointer(u16("meetrec – save the recording"))),
 		wsCaption|wsSysmenu, uintptr(x), uintptr(y), uintptr(W), uintptr(H), 0, 0, 0, 0)
@@ -1755,6 +1816,35 @@ func (g *gui) openFinish(dur float64) {
 	pSendMessageW.Call(g.fin.title, 0xB1, 0, ^uintptr(0)) // EM_SETSEL: select all, typing replaces it
 	pSetTimer.Call(hw, 2, 1000, 0)
 	g.fin.ready = true
+}
+
+type monitorinfo struct {
+	size    uint32
+	monitor rect32
+	work    rect32
+	flags   uint32
+}
+
+// workAreaHere: the work area (screen minus taskbar) of the screen the person is looking at:
+// the one with the mouse pointer, else the pill's, else the main one. On two screens the
+// finish window used to open on the main one, out of sight of a meeting on the other.
+func (g *gui) workAreaHere() image.Rectangle {
+	var mon uintptr
+	var pt point
+	if ok, _, _ := pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok != 0 {
+		mon, _, _ = pMonitorFromPoint.Call(uintptr(uint32(pt.X))|uintptr(uint32(pt.Y))<<32, 0) // MONITOR_DEFAULTTONULL
+	}
+	if mon == 0 {
+		mon, _, _ = pMonitorFromWindow.Call(g.overlay, 1) // MONITOR_DEFAULTTOPRIMARY
+	}
+	mi := monitorinfo{}
+	mi.size = uint32(unsafe.Sizeof(mi))
+	if ok, _, _ := pGetMonitorInfoW.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+		return image.Rect(int(mi.work.Left), int(mi.work.Top), int(mi.work.Right), int(mi.work.Bottom))
+	}
+	var wa rect32
+	pSystemParametersInfoW.Call(0x30, 0, uintptr(unsafe.Pointer(&wa)), 0) // SPI_GETWORKAREA: the main screen
+	return image.Rect(int(wa.Left), int(wa.Top), int(wa.Right), int(wa.Bottom))
 }
 
 // bringToFront puts a window on top and gives it the keyboard. Windows only lets the program
